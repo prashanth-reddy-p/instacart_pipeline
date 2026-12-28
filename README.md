@@ -15,10 +15,10 @@ CSV files (Unity Catalog volume, raw schema)
 03_silver_items    joined to products; orphan items quarantined
         |
         v
-05_dq_checks       8 checks, results saved, critical failures stop the job
+04_gold            daily orders, department reorder rate, top products
         |
         v
-04_gold            daily orders, department reorder rate, top products
+05_dq_checks       8 checks, results saved, critical failures stop the job
 ```
 
 Each layer has a single job:
@@ -42,6 +42,7 @@ Each layer has a single job:
 - **No department or aisle names.** This copy of the dataset has only IDs, so department tables use `department_id`.
 - **Historical data.** The data covers a fixed period and does not receive new orders. A scheduled run loads the month given by `run_date`. In a live system, the same parameter would select each day's new data.
 - **Check order.** Data quality checks run after the gold tables are rebuilt. A critical failure fails the job, but gold has already been updated by that point. See "Possible improvements."
+- **Initial load.** `silver.orders` already held all 3,346,083 orders from an earlier build, so the MERGE runs in this project updated existing rows and inserted none. The reruns show idempotency; they do not show a first load of each month from an empty table.
 
 ## How it works
 
@@ -66,7 +67,7 @@ Each layer has a single job:
 | daily_matches_orders | critical | Gold daily totals equal silver order count |
 | reorder_rate_in_range | critical | Department reorder rates are between 0 and 1 |
 
-Checks were tested with deliberately duplicated data. The duplicate check and the reconciliation check both failed, and the job stopped.
+The failure test added one duplicate row to `silver.orders`. `orders_order_id_unique` failed with 1 failed row, and task 05 stopped the job with `ValueError: Critical data quality checks failed: ['orders_order_id_unique']`. The other seven checks passed, including `daily_matches_orders`, so the reconciliation check did not catch this duplicate. Task 05 is the last task, so no downstream task was affected, but gold had already been rebuilt before the checks ran.
 
 ## How to run
 
@@ -76,6 +77,37 @@ Checks were tested with deliberately duplicated data. The duplicate check and th
 4. Create a Workflow job with the five tasks in the order shown above. Set the task dependencies, 2 retries per task, and a failure email.
 5. Add a job parameter named `run_date`, for example `2018-05-01`.
 6. Run the job. To test incremental loading, run again with `2018-06-01`, then rerun `2018-06-01` and confirm the order count does not change.
+
+## Results
+
+Measured on Databricks Free Edition with serverless compute, December 27 and 28, 2026. Durations come from the Workflow run list. Updated and inserted counts come from `DESCRIBE HISTORY` on `silver.orders` and row counts by table version. "Updated" is the number of matched rows the MERGE rewrote, which is the batch size for that month.
+
+| Run | run_date | Total duration | Orders updated (matched) | New orders (inserted) | DQ result |
+|---|---|---|---|---|---|
+| 1 | 2018-05-01 | 2m 8s | 318,965 | 0 | 8 of 8 PASS |
+| 2 | 2018-06-01 | 3m 9s | 268,559 | 0 | 8 of 8 PASS |
+| 3 (rerun of 2018-06-01) | 2018-06-01 | 1m 34s | 268,559 | 0 | 8 of 8 PASS |
+| 4 (failure test) | 2018-06-01 | 5m 43s, cancelled during retries | not checked | not checked | 7 of 8 PASS; `orders_order_id_unique` FAIL (1 row) |
+| 5 (clean rebuild after restore) | 2018-05-01 | 1m 43s | not checked | not checked | 8 of 8 PASS |
+
+Run 4 was cancelled by hand after its retries failed the same way. Its duration includes the retry wait, so it is not comparable to the other runs. Before the test, `silver.orders` was restored to the version prior to the injected duplicate, and the table was confirmed at 3,346,083 rows with all order IDs distinct. Run 5 rebuilt gold from that restored table.
+
+Row counts from the bronze, silver, and gold layers:
+
+| Table | Rows |
+|---|---|
+| bronze.orders | 3,346,083 |
+| bronze.order_products | 33,819,106 |
+| bronze.products | 49,688 |
+| silver.orders | 3,346,083 |
+| silver.order_items | 33,819,106 |
+| silver.orders_quarantine | 0 |
+| silver.order_items_quarantine | 0 |
+| gold.daily_orders | 372 |
+| gold.department_summary | 22 |
+| gold.top_products_by_department | 106 |
+
+Row accounting holds: bronze orders equal silver orders plus quarantine (3,346,083 = 3,346,083 + 0), and bronze order products equal silver order items plus quarantine (33,819,106 = 33,819,106 + 0).
 
 ## Design decisions
 
@@ -89,6 +121,7 @@ Checks were tested with deliberately duplicated data. The duplicate check and th
 ## Possible improvements
 
 - Run the data quality checks before the gold tasks, so a critical failure keeps gold unchanged. This needs the gold checks to read the previous gold tables, or the checks to be split into silver and gold groups.
+- Add a reconciliation check that counts distinct order IDs, so a duplicate is caught by the gold check as well as the uniqueness check.
 - Add pytest tests for the cleaning logic, with one good row and one bad row.
 - Replace the fixed `run_date` with a dynamic value so the schedule moves forward through the data.
 - Add a table of row-level order history using a slowly changing dimension, the same idea as dbt snapshots.
@@ -96,7 +129,7 @@ Checks were tested with deliberately duplicated data. The duplicate check and th
 ## Repository layout
 
 ```
-instacart-spark-pipeline/
+instacart_pipeline/
 ├── README.md
 ├── .gitignore
 ├── notebooks/
@@ -108,7 +141,3 @@ instacart-spark-pipeline/
 └── docs/
     └── architecture.md
 ```
-
-## Author
-
-Prashanth. Built as a portfolio project for data engineering and analytics engineering roles.
